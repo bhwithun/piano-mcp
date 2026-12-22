@@ -340,6 +340,55 @@ def test_bottles_schedule():
     check(ahead.pull() is None and not ahead.more, "empty lookahead")
 
 
+def test_pedals():
+    events, duration, count = server.compile_score(
+        {
+            "tempo": 60,
+            "notes": [{"pitch": "C4", "beat": 0, "length": 1, "velocity": 80}],
+            "pedals": [
+                {"pedal": "sustain", "beat": 0, "length": 2},
+                {"pedal": "soft", "beat": 0.5, "length": 0.5},
+                {"pedal": "sustain", "beat": 1, "length": 2},
+            ],
+        }
+    )
+    check(count == 1 and abs(duration - 3) < 1e-9, f"pedal lengthens {duration}")
+    at_zero = [event for event in events if event[0] == 0]
+    check(at_zero[0] == (0, 2, 64, 127), f"sustain down before the note {at_zero}")
+    check(at_zero[1][1] == 1, f"note follows pedal {at_zero}")
+    sustain = [event for event in events if event[1] == 2 and event[2] == 64]
+    check(sustain == [(0, 2, 64, 127), (3, 2, 64, 0)], f"merged sustain {sustain}")
+    soft = [event for event in events if event[2] == 67]
+    check(soft == [(0.5, 2, 67, 127), (1, 2, 67, 0)], f"soft {soft}")
+    try:
+        server.compile_score(
+            {
+                "tempo": 60,
+                "notes": [{"pitch": "C4", "beat": 0, "length": 1}],
+                "pedals": [{"pedal": "sostenuto", "beat": 0, "length": 1}],
+            }
+        )
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("accepted a bad pedal name")
+    try:
+        server.place_phrase(
+            0,
+            {
+                "tempo": 60,
+                "beats": 2,
+                "notes": [{"pitch": "C4", "beat": 0, "length": 1}],
+                "pedals": [{"pedal": "sustain", "beat": 2, "length": 1}],
+            },
+            0,
+        )
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("accepted a pedal at the phrase end")
+
+
 def main():
     test_pitches()
     test_chord_and_order()
@@ -353,6 +402,7 @@ def main():
     test_status_text()
     test_wait_while_idle_does_not_open_midi()
     test_bottles_schedule()
+    test_pedals()
     print("ok")
 
 

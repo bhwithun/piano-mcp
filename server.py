@@ -9,7 +9,18 @@ import json
 import sys
 import threading
 import time
-from ctypes import POINTER, WinDLL, byref, c_uint, c_ushort, c_void_p, c_wchar
+from ctypes import (
+    POINTER,
+    WinDLL,
+    byref,
+    c_size_t,
+    c_uint,
+    c_ushort,
+    c_void_p,
+    c_wchar,
+)
+
+import pianocorder
 
 NOTE_OFFSETS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 MAX_NOTES = 2000
@@ -21,6 +32,7 @@ DEFAULT_VELOCITY = 80
 DEFAULT_BUFFERED_BELOW = 12
 DEFAULT_WAIT_TIMEOUT = 20
 MAX_WAIT_TIMEOUT = 45
+PEDAL_CONTROLLERS = {"sustain": 64, "soft": 67}
 
 PLAY_DESCRIPTION = (
     "Play a piano score on this computer's speakers and return when it "
@@ -30,7 +42,11 @@ PLAY_DESCRIPTION = (
     "middle C), beat (start in quarter notes; 0 is the downbeat), length "
     "(duration in quarter notes; 1 is a quarter, 0.5 an eighth, 2 a half), "
     "and optional velocity (1-127, default 80). Notes that share a beat "
-    "play together. A new play replaces whatever is sounding. "
+    "play together. Optional pedals are sustain and soft, each with beat "
+    "and length in quarter notes. output is speakers (default) or "
+    "pianocorder. pianocorder plays the control signal for a Pianocorder "
+    "audio interface instead of piano sound. A new play replaces whatever "
+    "is sounding. "
     'Example: {"tempo":100,"notes":['
     '{"pitch":"C4","beat":0,"length":1.5},'
     '{"pitch":"E4","beat":0,"length":1.5},'
@@ -172,35 +188,116 @@ def _events_from_spans(spans, seconds_per_beat, origin):
     for start, end, midi, velocity in spans:
         events.append((origin + start * seconds_per_beat, 1, midi, velocity))
         events.append((origin + end * seconds_per_beat, 0, midi, 0))
-    events.sort()
+    events.sort(key=_event_sort_key)
     return events
+
+
+def _event_sort_key(event):
+    """Note-off, then pedal down, then note-on, then pedal up."""
+    when, kind, data1, data2 = event
+    if kind == 0:
+        order = 0
+    elif kind == 2 and data2 >= 64:
+        order = 1
+    elif kind == 1:
+        order = 2
+    else:
+        order = 3
+    return (when, order, data1, data2)
+
+
+def _raw_pedals(arguments):
+    """Return (name, start_beat, end_beat) for sustain and soft pedals."""
+    raw = arguments.get("pedals")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("pedals must be a list")
+    parsed = []
+    for index, item in enumerate(raw):
+        where = f"pedals[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where} must be an object")
+        name = item.get("pedal")
+        if name not in PEDAL_CONTROLLERS:
+            raise ValueError(f"{where} pedal must be sustain or soft")
+        if "beat" not in item or "length" not in item:
+            raise ValueError(f"{where} needs beat and length")
+        beat = _number(item["beat"], f"{where} beat")
+        length = _number(item["length"], f"{where} length")
+        if beat < 0:
+            raise ValueError(f"{where} beat must be zero or greater")
+        if length <= 0:
+            raise ValueError(f"{where} length must be greater than zero")
+        parsed.append((name, round(beat, 6), round(beat + length, 6)))
+    return parsed
+
+
+def _merge_intervals(intervals):
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _pedal_events(pedals, seconds_per_beat, origin, now):
+    """Controller events. A pedal whose start is already past is left out."""
+    events = []
+    for name, controller in PEDAL_CONTROLLERS.items():
+        spans = _merge_intervals(
+            (start, end) for pedal, start, end in pedals if pedal == name
+        )
+        for start, end in spans:
+            down = origin + start * seconds_per_beat
+            if down < now:
+                continue
+            up = origin + end * seconds_per_beat
+            events.append((down, 2, controller, 127))
+            events.append((up, 2, controller, 0))
+    return events
+
+
+def _score_end_beat(merged, pedals):
+    end = max(item[1] for item in merged)
+    if pedals:
+        end = max(end, max(item[2] for item in pedals))
+    return end
 
 
 def compile_score(arguments):
     """Turn a play argument object into timed MIDI events.
 
     Returns (events, duration_seconds, note_count). `beats` is ignored so
-    a whole score keeps its 8 minute limit.
+    a whole score keeps its 8 minute limit. Pedal events use kind 2.
     """
     tempo, merged = _merged_spans(arguments)
+    pedals = _raw_pedals(arguments)
     seconds_per_beat = 60.0 / tempo
-    duration = max(end for _, end, _, _ in merged) * seconds_per_beat
+    duration = _score_end_beat(merged, pedals) * seconds_per_beat
     if duration > MAX_SECONDS:
         raise ValueError("score is longer than 8 minutes")
     events = _events_from_spans(merged, seconds_per_beat, 0.0)
+    events.extend(_pedal_events(pedals, seconds_per_beat, 0.0, 0.0))
+    events.sort(key=_event_sort_key)
     return events, duration, len(merged)
 
 
-def _phrase_beats(arguments, merged):
+def _phrase_beats(arguments, merged, pedals):
     """Quarter-note length of an enqueued phrase. Notes may ring past it."""
     if "beats" not in arguments or arguments["beats"] is None:
-        return max(end for _, end, _, _ in merged)
+        return _score_end_beat(merged, pedals)
     beats = _number(arguments["beats"], "beats")
     if beats <= 0:
         raise ValueError("beats must be greater than zero")
     for start, _, _, _ in merged:
         if start >= beats:
             raise ValueError("a note starts at or after the phrase length")
+    for _name, start, _end in pedals:
+        if start >= beats:
+            raise ValueError("a pedal starts at or after the phrase length")
     return beats
 
 
@@ -213,13 +310,15 @@ def place_phrase(queued_until, arguments, now):
     how late the phrase was.
     """
     tempo, merged = _merged_spans(arguments)
+    pedals = _raw_pedals(arguments)
     seconds_per_beat = 60.0 / tempo
-    phrase_beats = _phrase_beats(arguments, merged)
+    phrase_beats = _phrase_beats(arguments, merged, pedals)
     phrase_seconds = phrase_beats * seconds_per_beat
-    latest = max(end for _, end, _, _ in merged) * seconds_per_beat
+    latest = _score_end_beat(merged, pedals) * seconds_per_beat
     if phrase_seconds > PHRASE_MAX_SECONDS or latest > PHRASE_MAX_SECONDS:
         raise ValueError("phrase is longer than 2 minutes")
     events = _events_from_spans(merged, seconds_per_beat, queued_until)
+    events.extend(_pedal_events(pedals, seconds_per_beat, queued_until, now))
     kept = []
     dropped = 0
     for event in events:
@@ -228,6 +327,7 @@ def place_phrase(queued_until, arguments, now):
                 dropped += 1
             continue
         kept.append(event)
+    kept.sort(key=_event_sort_key)
     late = max(0.0, now - queued_until)
     return (
         kept,
@@ -287,7 +387,7 @@ def plan_enqueue(plan, arguments, now):
         prior_events = [event for event in plan.events if event[0] >= place_now]
         prior_phrases = list(plan.phrases)
     combined = prior_events + events
-    combined.sort()
+    combined.sort(key=_event_sort_key)
     new_plan = StreamPlan(
         True,
         new_until,
@@ -420,9 +520,12 @@ class MidiOut:
         self.short(0xB0, 7, 127)  # volume
         self.short(0xB0, 11, 127)  # expression
         self.short(0xB0, 64, 0)  # sustain pedal up
+        self.short(0xB0, 67, 0)  # soft pedal up
 
     def silence(self):
         if self._open:
+            self.short(0xB0, 64, 0)  # sustain pedal up
+            self.short(0xB0, 67, 0)  # soft pedal up
             self.short(0xB0, 120, 0)  # all sound off
             self.short(0xB0, 123, 0)  # all notes off
 
@@ -857,7 +960,7 @@ class Player:
                         self._cond.wait(timeout=min(remaining, 0.05))
                 if outcome != "finished":
                     break
-                status = 0x90 if kind == 1 else 0x80
+                status = _midi_status(kind)
                 if not self._send(status, note, velocity, owns):
                     with self._cond:
                         outcome = "stopped" if self._stop_flag or self._mode != "oneshot" else "replaced"
@@ -990,7 +1093,7 @@ class Player:
             if not due:
                 continue
             for _when, kind, note, velocity in due:
-                status = 0x90 if kind == 1 else 0x80
+                status = _midi_status(kind)
                 try:
                     sent = self._send(status, note, velocity, owns)
                 except Exception as exc:
@@ -1002,6 +1105,14 @@ class Player:
                     if silence:
                         self._silence()
                     return
+
+
+def _midi_status(kind):
+    if kind == 2:
+        return 0xB0
+    if kind == 1:
+        return 0x90
+    return 0x80
 
 
 def tool_text(text, is_error=False):
@@ -1043,6 +1154,39 @@ PLAY_SCHEMA = {
                 "required": ["pitch", "beat", "length"],
             },
         },
+        "pedals": {
+            "type": "array",
+            "description": (
+                "Optional sustain and soft pedal intervals. "
+                "beat is the press, length is how long it stays down."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "pedal": {
+                        "type": "string",
+                        "description": "sustain or soft.",
+                    },
+                    "beat": {
+                        "type": "number",
+                        "description": "Press time in quarter notes.",
+                    },
+                    "length": {
+                        "type": "number",
+                        "description": "How long the pedal stays down, in quarter notes.",
+                    },
+                },
+                "required": ["pedal", "beat", "length"],
+            },
+        },
+        "output": {
+            "type": "string",
+            "description": (
+                "speakers plays the GS piano. pianocorder plays the "
+                "Pianocorder audio-interface signal on the Windows wave device. "
+                "Default speakers."
+            ),
+        },
     },
     "required": ["notes"],
 }
@@ -1052,6 +1196,7 @@ ENQUEUE_SCHEMA = {
     "properties": {
         "tempo": PLAY_SCHEMA["properties"]["tempo"],
         "notes": PLAY_SCHEMA["properties"]["notes"],
+        "pedals": PLAY_SCHEMA["properties"]["pedals"],
         "beats": {
             "type": "number",
             "description": (
@@ -1110,10 +1255,224 @@ TOOLS = [
 ]
 
 
+class WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", c_ushort),
+        ("nChannels", c_ushort),
+        ("nSamplesPerSec", c_uint),
+        ("nAvgBytesPerSec", c_uint),
+        ("nBlockAlign", c_ushort),
+        ("wBitsPerSample", c_ushort),
+        ("cbSize", c_ushort),
+    ]
+
+
+class WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", c_void_p),
+        ("dwBufferLength", c_uint),
+        ("dwBytesRecorded", c_uint),
+        ("dwUser", c_size_t),
+        ("dwFlags", c_uint),
+        ("dwLoops", c_uint),
+        ("lpNext", c_void_p),
+        ("reserved", c_size_t),
+    ]
+
+
+class WAVEOUTCAPS(ctypes.Structure):
+    _fields_ = [
+        ("wMid", c_ushort),
+        ("wPid", c_ushort),
+        ("vDriverVersion", c_uint),
+        ("szPname", c_wchar * 32),
+        ("dwFormats", c_uint),
+        ("wChannels", c_ushort),
+        ("wReserved1", c_ushort),
+        ("dwSupport", c_uint),
+    ]
+
+
+def wave_devices():
+    """Names of the Windows wave outputs, in device-number order."""
+    winmm = WinDLL("winmm")
+    winmm.waveOutGetNumDevs.restype = c_uint
+    winmm.waveOutGetDevCapsW.argtypes = [c_size_t, POINTER(WAVEOUTCAPS), c_uint]
+    winmm.waveOutGetDevCapsW.restype = c_uint
+    names = []
+    for index in range(winmm.waveOutGetNumDevs()):
+        caps = WAVEOUTCAPS()
+        error = winmm.waveOutGetDevCapsW(
+            c_size_t(index), byref(caps), c_uint(ctypes.sizeof(caps))
+        )
+        names.append(caps.szPname if error == 0 else f"wave device {index}")
+    return names
+
+
+def wave_device_name(device):
+    if device is None:
+        return "Windows wave mapper"
+    names = wave_devices()
+    if isinstance(device, bool) or not isinstance(device, int) or device < 0 or device >= len(names):
+        listed = ", ".join(f"{index} {name}" for index, name in enumerate(names)) or "none"
+        raise ValueError(f"wave device {device} is not available ({listed})")
+    return names[device]
+
+
+def pianocorder_signal(arguments):
+    """Validate a score and return WAV bytes, frame stats, and WAV seconds."""
+    compile_score(arguments)
+    tempo, merged = _merged_spans(arguments)
+    pedals = _raw_pedals(arguments)
+    seconds_per_beat = 60.0 / tempo
+    notes = [
+        {
+            "note": midi,
+            "vel": velocity,
+            "start": start * seconds_per_beat,
+            "end": end * seconds_per_beat,
+        }
+        for start, end, midi, velocity in merged
+    ]
+    sustain = [
+        {"start": start * seconds_per_beat, "end": end * seconds_per_beat}
+        for name, start, end in pedals
+        if name == "sustain"
+    ]
+    soft = [
+        {"start": start * seconds_per_beat, "end": end * seconds_per_beat}
+        for name, start, end in pedals
+        if name == "soft"
+    ]
+    bits, _levels, stats = pianocorder.build_frames(notes, sustain, soft)
+    samples = pianocorder.render_biphase(bits)
+    wav = pianocorder.wav_bytes(samples)
+    return wav, stats, len(samples) / pianocorder.SAMPLE_RATE
+
+
+def play_wave(pcm, device, stop):
+    """Play stereo 16-bit PCM. Return 'finished' or 'stopped'."""
+    winmm = WinDLL("winmm")
+    winmm.waveOutOpen.argtypes = [
+        POINTER(c_void_p),
+        c_size_t,
+        POINTER(WAVEFORMATEX),
+        c_void_p,
+        c_void_p,
+        c_uint,
+    ]
+    winmm.waveOutOpen.restype = c_uint
+    winmm.waveOutPrepareHeader.argtypes = [c_void_p, POINTER(WAVEHDR), c_uint]
+    winmm.waveOutPrepareHeader.restype = c_uint
+    winmm.waveOutWrite.argtypes = [c_void_p, POINTER(WAVEHDR), c_uint]
+    winmm.waveOutWrite.restype = c_uint
+    winmm.waveOutUnprepareHeader.argtypes = [c_void_p, POINTER(WAVEHDR), c_uint]
+    winmm.waveOutUnprepareHeader.restype = c_uint
+    winmm.waveOutReset.argtypes = [c_void_p]
+    winmm.waveOutReset.restype = c_uint
+    winmm.waveOutClose.argtypes = [c_void_p]
+    winmm.waveOutClose.restype = c_uint
+    fmt = WAVEFORMATEX()
+    fmt.wFormatTag = 1
+    fmt.nChannels = 2
+    fmt.nSamplesPerSec = pianocorder.SAMPLE_RATE
+    fmt.nAvgBytesPerSec = pianocorder.SAMPLE_RATE * 4
+    fmt.nBlockAlign = 4
+    fmt.wBitsPerSample = 16
+    handle = c_void_p()
+    device_id = -1 if device is None else device
+    error = winmm.waveOutOpen(
+        byref(handle), c_size_t(device_id), byref(fmt), None, None, 0
+    )
+    if error != 0:
+        raise OSError(f"Could not open the wave output (error {error})")
+    try:
+        chunk = pianocorder.SAMPLE_RATE * 2
+        offset = 0
+        while offset < len(pcm):
+            if stop.is_set():
+                return "stopped"
+            piece = pcm[offset:offset + chunk]
+            buffer = ctypes.create_string_buffer(piece)
+            header = WAVEHDR()
+            header.lpData = ctypes.cast(buffer, c_void_p)
+            header.dwBufferLength = len(piece)
+            error = winmm.waveOutPrepareHeader(
+                handle, byref(header), c_uint(ctypes.sizeof(header))
+            )
+            if error != 0:
+                raise OSError(f"Could not prepare wave audio (error {error})")
+            error = winmm.waveOutWrite(
+                handle, byref(header), c_uint(ctypes.sizeof(header))
+            )
+            if error != 0:
+                raise OSError(f"Could not play wave audio (error {error})")
+            while not header.dwFlags & 1:
+                if stop.is_set():
+                    winmm.waveOutReset(handle)
+                time.sleep(0.02)
+            winmm.waveOutUnprepareHeader(
+                handle, byref(header), c_uint(ctypes.sizeof(header))
+            )
+            if stop.is_set():
+                return "stopped"
+            offset += len(piece)
+        return "finished"
+    finally:
+        winmm.waveOutReset(handle)
+        winmm.waveOutClose(handle)
+
+
+class WavePlay:
+    """One Pianocorder signal at a time. stop ends it from another thread."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._job = None
+        self._thread = None
+
+    def cancel(self):
+        with self._lock:
+            job = self._job
+            self._job = None
+            self._stop.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=3)
+        return job
+
+    def start(self, pcm, device, job, on_done):
+        replaced = self.cancel()
+        self._stop = threading.Event()
+        with self._lock:
+            self._job = job
+
+        def run():
+            try:
+                outcome = play_wave(pcm, device, self._stop)
+                detail = ""
+            except Exception as exc:
+                outcome = "error"
+                detail = str(exc)
+            with self._lock:
+                current = self._job
+                if current is job:
+                    self._job = None
+                else:
+                    current = None
+            if current is not None:
+                on_done(current, outcome, detail)
+
+        self._thread = threading.Thread(target=run, name="pianocorder-play", daemon=True)
+        self._thread.start()
+        return replaced
+
+
 class Server:
     def __init__(self):
         self._write_lock = threading.Lock()
         self._player = Player(self._write_result)
+        self._wave = WavePlay()
 
     def _write(self, message):
         payload = json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
@@ -1161,7 +1520,10 @@ class Server:
                             "Do not mix play and enqueue in one performance. Stop ends either mode. "
                             "pitch examples: C4 is middle C, F#5, Bb3. "
                             "beat is the start in quarter notes and length is the duration "
-                            "in quarter notes. Chords share a beat."
+                            "in quarter notes. Chords share a beat. "
+                            "Optional pedals use pedal sustain or soft. "
+                            "output pianocorder plays the Pianocorder interface signal "
+                            "instead of the speakers."
                         ),
                     },
                 )
@@ -1192,6 +1554,7 @@ class Server:
         name = params.get("name")
         arguments = params.get("arguments") or {}
         if name == "stop":
+            self._stop_pianocorder()
             self._write_result(request_id, tool_text(self._player.stop()))
             return
         if name == "enqueue":
@@ -1206,12 +1569,79 @@ class Server:
                 tool_text(f"Unknown tool: {name}", is_error=True),
             )
             return
+        output = arguments.get("output") or "speakers"
+        if output not in ("speakers", "pianocorder"):
+            self._write_result(
+                request_id,
+                tool_text("output must be speakers or pianocorder", is_error=True),
+            )
+            return
         try:
             events, duration, note_count = compile_score(arguments)
         except ValueError as exc:
             self._write_result(request_id, tool_text(str(exc), is_error=True))
             return
+        if output == "pianocorder":
+            self._play_pianocorder(arguments, request_id)
+            return
+        self._stop_pianocorder()
         self._player.play(events, duration, note_count, request_id)
+
+    def _stop_pianocorder(self):
+        job = self._wave.cancel()
+        if job is None:
+            return
+        text = (
+            f"Stopped. The Pianocorder signal had {job['frames']} frames "
+            f"and was {job['duration']:.2f} seconds."
+        )
+        self._write_result(job["request"], tool_text(text))
+
+    def _play_pianocorder(self, arguments, request_id):
+        self._player.stop()
+        try:
+            wav, stats, duration = pianocorder_signal(arguments)
+            device_name = wave_device_name(None)
+        except (OSError, ValueError) as exc:
+            self._write_result(request_id, tool_text(str(exc), is_error=True))
+            return
+        print(
+            f"Playing {stats['frames']} frames ({duration:.2f} seconds) "
+            f"as a Pianocorder signal on {device_name}.",
+            file=sys.stderr,
+        )
+        job = {
+            "request": request_id,
+            "frames": stats["frames"],
+            "duration": duration,
+            "device": device_name,
+        }
+
+        def on_done(done_job, outcome, detail):
+            if outcome == "finished":
+                text = (
+                    f"Played {done_job['frames']} frames in {done_job['duration']:.2f} "
+                    f"seconds on {done_job['device']}."
+                )
+                self._write_result(done_job["request"], tool_text(text))
+            elif outcome == "stopped":
+                text = (
+                    f"Stopped. The Pianocorder signal had {done_job['frames']} frames "
+                    f"and was {done_job['duration']:.2f} seconds."
+                )
+                self._write_result(done_job["request"], tool_text(text))
+            else:
+                self._write_result(
+                    done_job["request"],
+                    tool_text(detail or "Playback failed.", is_error=True),
+                )
+
+        replaced = self._wave.start(wav[44:], None, job, on_done)
+        if replaced is not None:
+            self._write_result(
+                replaced["request"],
+                tool_text("Stopped because a new score replaced it."),
+            )
 
     def serve(self):
         stdin = sys.stdin.buffer
@@ -1227,6 +1657,7 @@ class Server:
             except json.JSONDecodeError:
                 continue
             self.handle(message)
+        self._wave.cancel()
         self._player.close()
 
 
@@ -1309,40 +1740,165 @@ def play_stream(phrases):
         sys.exit(1)
 
 
+USAGE = (
+    "Usage: python server.py [score.json] [--pianocorder] "
+    "[--pianocorder-wav FILE] [--pianocorder-device N]\n"
+    "       python server.py [--demo | --demo-stream | --bottles N]"
+)
+
+
+def _parse_cli(argv):
+    pianocorder = False
+    wav_path = None
+    device = None
+    list_devices = False
+    positional = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--pianocorder":
+            pianocorder = True
+        elif arg == "--pianocorder-wav":
+            index += 1
+            if index >= len(argv):
+                raise ValueError("--pianocorder-wav needs a file path")
+            wav_path = argv[index]
+        elif arg == "--pianocorder-device":
+            if index + 1 >= len(argv) or argv[index + 1].startswith("--"):
+                list_devices = True
+            else:
+                index += 1
+                device = argv[index]
+        elif arg.startswith("--"):
+            positional.append(arg)
+        else:
+            positional.append(arg)
+        index += 1
+    return {
+        "pianocorder": pianocorder or wav_path is not None,
+        "play": pianocorder,
+        "wav_path": wav_path,
+        "device": device,
+        "list_devices": list_devices,
+        "positional": positional,
+    }
+
+
+def _wave_device_argument(text):
+    try:
+        device = int(text)
+    except ValueError as exc:
+        raise ValueError("--pianocorder-device needs a device number") from exc
+    if str(device) != text.strip():
+        raise ValueError("--pianocorder-device needs a device number")
+    return device
+
+
+def play_pianocorder_score(arguments, device, wav_path, play):
+    wav, stats, duration = pianocorder_signal(arguments)
+    if wav_path is not None:
+        with open(wav_path, "wb") as handle:
+            handle.write(wav)
+        print(
+            f"Wrote {wav_path} ({stats['frames']} frames, {duration:.2f} seconds)."
+        )
+    if not play:
+        return
+    name = wave_device_name(device)
+    print(
+        f"Playing {stats['frames']} frames ({duration:.2f} seconds) "
+        f"as a Pianocorder signal on {name}.",
+        file=sys.stderr,
+    )
+    print(
+        "This is the Pianocorder control signal, not piano audio. "
+        "The audio interface has to be this playback device.",
+        file=sys.stderr,
+    )
+    stop = threading.Event()
+    try:
+        outcome = play_wave(wav[44:], device, stop)
+    except KeyboardInterrupt:
+        stop.set()
+        raise
+    if outcome != "finished":
+        print(
+            f"Stopped. The Pianocorder signal had {stats['frames']} frames "
+            f"and was {duration:.2f} seconds."
+        )
+        return
+    print(
+        f"Played {stats['frames']} frames in {duration:.2f} seconds on {name}."
+    )
+
+
 def main():
-    if len(sys.argv) == 2 and sys.argv[1] == "--demo":
+    try:
+        command = _parse_cli(sys.argv[1:])
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        print(USAGE, file=sys.stderr)
+        sys.exit(2)
+    if command["list_devices"]:
+        print("Windows wave mapper (default)")
+        for index, name in enumerate(wave_devices()):
+            print(f"{index}: {name}")
+        return
+    if command["device"] is not None and not command["pianocorder"]:
+        print(
+            "--pianocorder-device needs --pianocorder or --pianocorder-wav",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    positional = command["positional"]
+    if not positional and not command["pianocorder"]:
+        Server().serve()
+        return
+    if positional == ["--demo"] and not command["pianocorder"]:
         play_score(DEMO_SCORE)
         return
-    if len(sys.argv) == 2 and sys.argv[1] == "--demo-stream":
+    if positional == ["--demo-stream"]:
         play_stream(STREAM_DEMO)
         return
-    if len(sys.argv) >= 2 and sys.argv[1] == "--bottles":
-        if len(sys.argv) != 3:
+    if positional[:1] == ["--bottles"]:
+        if len(positional) != 2 or command["pianocorder"]:
             print("Usage: python server.py --bottles N", file=sys.stderr)
             sys.exit(2)
         import bottles
 
         try:
-            count = bottles.parse_count(sys.argv[2])
+            count = bottles.parse_count(positional[1])
         except ValueError as exc:
             print(exc, file=sys.stderr)
             sys.exit(2)
         bottles.play(count)
         return
-    if len(sys.argv) == 2 and sys.argv[1].lower().endswith(".json"):
+    if (
+        len(positional) == 1
+        and positional[0].lower().endswith(".json")
+    ):
         try:
-            play_score_file(sys.argv[1])
+            with open(positional[0], encoding="utf-8") as handle:
+                arguments = json.load(handle)
+            device = None
+            if command["device"] is not None:
+                device = _wave_device_argument(command["device"])
+                wave_device_name(device)
+            if command["pianocorder"]:
+                play_pianocorder_score(
+                    arguments,
+                    device,
+                    command["wav_path"],
+                    command["play"],
+                )
+            else:
+                play_score(arguments)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             print(exc, file=sys.stderr)
             sys.exit(1)
         return
-    if len(sys.argv) > 1:
-        print(
-            "Usage: python server.py [score.json | --demo | --demo-stream | --bottles N]",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    Server().serve()
+    print(USAGE, file=sys.stderr)
+    sys.exit(2)
 
 
 if __name__ == "__main__":

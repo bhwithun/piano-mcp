@@ -92,14 +92,40 @@ That streams "N bottles of beer" through `enqueue` and `wait`, from N down to th
 python server.py happy-birthday.json
 ```
 
+A score may also hold the sustain and soft pedals. Each pedal has `beat` and `length` in quarter notes, like a note. On the speakers those are MIDI controllers. Overlapping presses of the same pedal stay down until the later release.
+
+```json
+"pedals": [
+  {"pedal": "sustain", "beat": 0, "length": 4},
+  {"pedal": "soft", "beat": 8, "length": 4}
+]
+```
+
+## Pianocorder
+
+`--pianocorder` plays the same score as the control signal for a Pianocorder with Mark Fontana's audio interface, instead of piano sound. The signal is on the right channel. The left channel is silent. Windows sends it to the wave mapper unless you pick another output. That device has to be the interface. The signal is not something to listen to.
+
+```text
+python server.py rondo-alla-turca.json --pianocorder
+python server.py rondo-alla-turca.json --pianocorder-wav rondo.wav
+python server.py --pianocorder-device
+```
+
+`--pianocorder-device` with no number lists the wave outputs. `--pianocorder-device N` selects one. `--pianocorder-wav` only writes the file. The two flags together write the file and play it.
+
+The Pianocorder has 80 keys, C#1 through G#7, and one loudness for the bass half and one for the treble half. Notes outside that range are shifted by octaves. A key stays down for at least three frames (about 85 ms), and a repeated key gets one frame off between strikes. The sustain and soft pedals in the score are sent. These scores do not invent pedals when the field is left out. The file starts and ends with two seconds of blank frames so the player can lock on. `enqueue`, `wait`, and `--bottles` stay on the GS piano.
+
+An MCP `play` uses the same choice: `"output": "speakers"` or `"output": "pianocorder"`.
+
 With no arguments, `server.py` is the MCP server and waits for JSON-RPC on stdin. Stdout is protocol only. Logs go to stderr.
 
 ## Checks
 
-`test_score.py` checks pitch parsing, chords, overlap merging, retriggers, the length and count limits, and stream scheduling. It does not open the sound device.
+`test_score.py` checks pitch parsing, chords, overlap merging, retriggers, pedals, the length and count limits, and stream scheduling. It does not open the sound device. `test_pianocorder.py` checks the Pianocorder signal without opening the sound device. If Node.js is installed and `PIANOCORDER_WEB` points at a checkout of [pianocorder-web](https://github.com/astrocadia/pianocorder-web), that test also compares frames and the WAV against that encoder and decoder.
 
 ```text
 python test_score.py
+python test_pianocorder.py
 ```
 
 ## Register
