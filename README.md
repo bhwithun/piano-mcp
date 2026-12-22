@@ -1,6 +1,6 @@
 # Piano MCP
 
-A local [MCP](https://modelcontextprotocol.io) server that plays one piano on the computer's speakers. The agent writes a score and calls `play`. The sound is the Windows Acoustic Grand Piano from the Microsoft GS Wavetable Synth.
+A local [MCP](https://modelcontextprotocol.io) server that plays one piano on the computer's speakers. The agent either sends a finished score with `play`, or keeps a song going with `enqueue` and `wait`. The sound is the Windows Acoustic Grand Piano from the Microsoft GS Wavetable Synth.
 
 The server speaks MCP over stdin and stdout (newline-delimited JSON-RPC). It uses the Python standard library and the Windows `winmm` MIDI mapper. There are no packages to install.
 
@@ -9,13 +9,15 @@ The server speaks MCP over stdin and stdout (newline-delimited JSON-RPC). It use
 - Windows, with the Microsoft GS Wavetable Synth available as a MIDI output
 - Python 3
 
-Playback goes through MIDI output device 0 via the MIDI mapper. If that device is missing, `play` returns an error.
+Playback goes through MIDI output device 0 via the MIDI mapper. If that device is missing, playback returns an error.
+
+The agent picks one mode per song. `play` is the whole score. `enqueue` and `wait` are the continuous stream. `stop` ends either one. Mixing them in one performance cuts off whichever is already sounding when `play` starts, and `enqueue` during `play` waits until that score finishes before the stream begins.
 
 ## Tools
 
 ### `play`
 
-Plays a score and returns when the sound finishes or is stopped. A new `play` replaces whatever is sounding.
+Plays one complete score and returns when the sound finishes or is stopped. A new `play` replaces whatever is sounding, including a stream.
 
 | Field | Meaning |
 | --- | --- |
@@ -42,9 +44,25 @@ A score may last at most 8 minutes. If the same pitch truly overlaps, the server
 
 A finished call reports how many notes played, how long they lasted, and the MIDI device name. Example: `Played 4 notes in 2.40 seconds on Microsoft GS Wavetable Synth`.
 
+### `enqueue`
+
+Adds the next phrase to a stream and returns immediately. `beat: 0` in that call is the join onto the music already queued, not the start of the song. Keep about 20 to 40 seconds queued so there is time to write the next phrase. Each phrase is at most 2 minutes and 2000 notes. The session itself has no duration cap, so a song can continue indefinitely.
+
+Optional `beats` is the phrase length in quarter notes. When it is omitted, the phrase runs to the latest note end. A note may ring past `beats` into the next phrase. Each phrase may use its own tempo.
+
+The result reports how many seconds are still buffered and the join beat. Example: `Queued 16 notes, 18.40 seconds buffered, join at beat 32.00.`
+
+If the phrase arrives late, notes that should already have started are dropped and the rest stay on the original clock. The result says how many were dropped and how late the call was. After the buffer has been empty for 2 seconds, the next `enqueue` starts a new session at beat 0.
+
+### `wait`
+
+Blocks until the buffer is at or below `buffered_below` seconds (default 12), the stream is idle, or `timeout_seconds` elapses (default 20, maximum 45). Then it reports the buffer and the current beat. Example: `18.40 seconds buffered, at beat 30.00, playing.`
+
+Call `wait` when about 12 seconds of music remain, write the next phrase while that buffer plays, and `enqueue` it before the buffer runs out. `wait` while nothing is streaming returns immediately. It does not stop the music.
+
 ### `stop`
 
-Silences the piano immediately. A `play` that is still waiting returns as stopped.
+Silences the piano immediately. It ends a `play` or a stream. A `play` that is still waiting returns as stopped.
 
 ## Hear it
 
@@ -56,6 +74,18 @@ python server.py --demo
 
 That plays a C major chord and a one-octave arpeggio, about three seconds.
 
+```text
+python server.py --demo-stream
+```
+
+That enqueues two joined phrases. The chord rings across the join, and the music lasts about two and a half seconds.
+
+```text
+python server.py --bottles 92
+```
+
+That streams "N bottles of beer" through `enqueue` and `wait`, from N down to the last bottle and a short ending. `bottles.py` is the score and the streamer that command runs. N is an integer from 1 to 999. Each verse is eight bars, about 13 seconds, so 99 bottles runs a bit over 20 minutes. Playback starts as soon as the first verses are queued and refills the buffer until the ending.
+
 `happy-birthday.json` is a short arrangement with a left-hand pattern and a melody. Play any score file the same way:
 
 ```text
@@ -66,7 +96,7 @@ With no arguments, `server.py` is the MCP server and waits for JSON-RPC on stdin
 
 ## Checks
 
-`test_score.py` checks pitch parsing, chords, overlap merging, retriggers, and the length and count limits. It does not open the sound device.
+`test_score.py` checks pitch parsing, chords, overlap merging, retriggers, the length and count limits, and stream scheduling. It does not open the sound device.
 
 ```text
 python test_score.py

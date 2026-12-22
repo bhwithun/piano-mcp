@@ -14,8 +14,13 @@ from ctypes import POINTER, WinDLL, byref, c_uint, c_ushort, c_void_p, c_wchar
 NOTE_OFFSETS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 MAX_NOTES = 2000
 MAX_SECONDS = 8 * 60
+PHRASE_MAX_SECONDS = 2 * 60
+GRACE_SECONDS = 2
 DEFAULT_TEMPO = 100
 DEFAULT_VELOCITY = 80
+DEFAULT_BUFFERED_BELOW = 12
+DEFAULT_WAIT_TIMEOUT = 20
+MAX_WAIT_TIMEOUT = 45
 
 PLAY_DESCRIPTION = (
     "Play a piano score on this computer's speakers and return when it "
@@ -98,12 +103,12 @@ def _is_int_text(text):
     return bool(text) and text.isdigit()
 
 
-def compile_score(arguments):
-    """Turn a play argument object into timed MIDI events.
+def _merged_spans(arguments):
+    """Return tempo and merged note spans in quarter-note beats.
 
-    Events are (seconds, kind, note, velocity). kind 0 is note-off and
-    kind 1 is note-on, so an off sorts before an on at the same instant
-    and a voice can be reused.
+    Each span is (start_beat, end_beat, midi, velocity). Overlapping notes
+    of the same pitch merge. A note that starts where the previous one ends
+    stays separate so it can retrigger.
     """
     if not isinstance(arguments, dict):
         raise ValueError("arguments must be an object")
@@ -142,8 +147,6 @@ def compile_score(arguments):
             velocity = DEFAULT_VELOCITY
         parsed.append((round(beat, 6), round(beat + length, 6), midi, velocity))
 
-    # Merge only when the same pitch truly overlaps. A note that starts
-    # where the previous one ends stays separate so it can retrigger.
     merged = []
     for midi in sorted({item[2] for item in parsed}):
         spans = sorted(item for item in parsed if item[2] == midi)
@@ -156,18 +159,213 @@ def compile_score(arguments):
             merged.append((start, end, midi, velocity))
             start, end, velocity = next_start, next_end, next_velocity
         merged.append((start, end, midi, velocity))
+    return tempo, merged
 
+
+def _events_from_spans(spans, seconds_per_beat, origin):
+    """Events are (seconds, kind, note, velocity).
+
+    kind 0 is note-off and kind 1 is note-on, so an off sorts before an on
+    at the same instant and a voice can be reused.
+    """
+    events = []
+    for start, end, midi, velocity in spans:
+        events.append((origin + start * seconds_per_beat, 1, midi, velocity))
+        events.append((origin + end * seconds_per_beat, 0, midi, 0))
+    events.sort()
+    return events
+
+
+def compile_score(arguments):
+    """Turn a play argument object into timed MIDI events.
+
+    Returns (events, duration_seconds, note_count). `beats` is ignored so
+    a whole score keeps its 8 minute limit.
+    """
+    tempo, merged = _merged_spans(arguments)
     seconds_per_beat = 60.0 / tempo
     duration = max(end for _, end, _, _ in merged) * seconds_per_beat
     if duration > MAX_SECONDS:
         raise ValueError("score is longer than 8 minutes")
-
-    events = []
-    for start, end, midi, velocity in merged:
-        events.append((start * seconds_per_beat, 1, midi, velocity))
-        events.append((end * seconds_per_beat, 0, midi, 0))
-    events.sort()
+    events = _events_from_spans(merged, seconds_per_beat, 0.0)
     return events, duration, len(merged)
+
+
+def _phrase_beats(arguments, merged):
+    """Quarter-note length of an enqueued phrase. Notes may ring past it."""
+    if "beats" not in arguments or arguments["beats"] is None:
+        return max(end for _, end, _, _ in merged)
+    beats = _number(arguments["beats"], "beats")
+    if beats <= 0:
+        raise ValueError("beats must be greater than zero")
+    for start, _, _, _ in merged:
+        if start >= beats:
+            raise ValueError("a note starts at or after the phrase length")
+    return beats
+
+
+def place_phrase(queued_until, arguments, now):
+    """Place a phrase on the session clock.
+
+    queued_until and now are seconds from the session origin. Events already
+    in the past are dropped. Returns events, the new queue end, how many
+    notes were kept, how many were dropped, the phrase length in beats, and
+    how late the phrase was.
+    """
+    tempo, merged = _merged_spans(arguments)
+    seconds_per_beat = 60.0 / tempo
+    phrase_beats = _phrase_beats(arguments, merged)
+    phrase_seconds = phrase_beats * seconds_per_beat
+    latest = max(end for _, end, _, _ in merged) * seconds_per_beat
+    if phrase_seconds > PHRASE_MAX_SECONDS or latest > PHRASE_MAX_SECONDS:
+        raise ValueError("phrase is longer than 2 minutes")
+    events = _events_from_spans(merged, seconds_per_beat, queued_until)
+    kept = []
+    dropped = 0
+    for event in events:
+        if event[0] < now:
+            if event[1] == 1:
+                dropped += 1
+            continue
+        kept.append(event)
+    late = max(0.0, now - queued_until)
+    return (
+        kept,
+        queued_until + phrase_seconds,
+        len(merged) - dropped,
+        dropped,
+        phrase_beats,
+        late,
+    )
+
+
+class StreamPlan:
+    """Queued stream, in session seconds. Callers treat it as immutable."""
+
+    def __init__(
+        self,
+        has_session=False,
+        queued_until=0.0,
+        session_beat=0.0,
+        events=None,
+        phrases=None,
+    ):
+        self.has_session = has_session
+        self.queued_until = queued_until
+        self.session_beat = session_beat
+        self.events = [] if events is None else list(events)
+        self.phrases = [] if phrases is None else list(phrases)
+
+
+def continuation(has_session, now, queued_until):
+    """Return 'continue' during the phrase and for 2 seconds after it."""
+    if not has_session:
+        return "restart"
+    if now <= queued_until + GRACE_SECONDS:
+        return "continue"
+    return "restart"
+
+
+def plan_enqueue(plan, arguments, now):
+    """Return (new_plan, info). Does not mutate plan."""
+    new_clock = continuation(plan.has_session, now, plan.queued_until) == "restart"
+    if new_clock:
+        queued_until = 0.0
+        place_now = 0.0
+        join_beat = 0.0
+    else:
+        queued_until = plan.queued_until
+        place_now = now
+        join_beat = plan.session_beat
+    events, new_until, note_count, dropped, phrase_beats, late = place_phrase(
+        queued_until, arguments, place_now
+    )
+    if new_clock:
+        prior_events = []
+        prior_phrases = []
+    else:
+        prior_events = [event for event in plan.events if event[0] >= place_now]
+        prior_phrases = list(plan.phrases)
+    combined = prior_events + events
+    combined.sort()
+    new_plan = StreamPlan(
+        True,
+        new_until,
+        join_beat + phrase_beats,
+        combined,
+        prior_phrases + [(queued_until, new_until, join_beat, join_beat + phrase_beats)],
+    )
+    info = {
+        "new_clock": new_clock,
+        "restarted": new_clock and plan.has_session,
+        "join_beat": join_beat,
+        "note_count": note_count,
+        "dropped": dropped,
+        "late": 0.0 if new_clock else late,
+        "buffered": max(0.0, new_until - place_now),
+        "phrase_beats": phrase_beats,
+    }
+    return new_plan, info
+
+
+def beat_at(phrases, now):
+    """Session beat at a time in seconds, following each phrase's own tempo."""
+    if now < 0:
+        now = 0.0
+    if not phrases:
+        return 0.0
+    for start_s, end_s, start_b, end_b in phrases:
+        if now <= end_s:
+            span = end_s - start_s
+            if span <= 0:
+                return end_b
+            frac = (now - start_s) / span
+            if frac < 0:
+                frac = 0.0
+            if frac > 1:
+                frac = 1.0
+            return start_b + frac * (end_b - start_b)
+    return phrases[-1][3]
+
+
+def format_enqueue(info):
+    message = f"Queued {info['note_count']} notes"
+    if info["dropped"]:
+        message += f", dropped {info['dropped']} already past"
+    if info["late"] >= 0.05:
+        message += f", {info['late']:.2f} seconds late"
+    message += (
+        f", {info['buffered']:.2f} seconds buffered, "
+        f"join at beat {info['join_beat']:.2f}."
+    )
+    if info["restarted"]:
+        return "Started a new session. " + message
+    return message
+
+
+def format_wait(buffered, beat, playing):
+    state = "playing" if playing else "idle"
+    return f"{buffered:.2f} seconds buffered, at beat {beat:.2f}, {state}."
+
+
+def wait_arguments(arguments):
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValueError("arguments must be an object")
+    if "buffered_below" in arguments and arguments["buffered_below"] is not None:
+        below = _number(arguments["buffered_below"], "buffered_below")
+    else:
+        below = DEFAULT_BUFFERED_BELOW
+    if below < 0:
+        raise ValueError("buffered_below must be zero or greater")
+    if "timeout_seconds" in arguments and arguments["timeout_seconds"] is not None:
+        timeout = _number(arguments["timeout_seconds"], "timeout_seconds")
+    else:
+        timeout = DEFAULT_WAIT_TIMEOUT
+    if timeout < 0 or timeout > MAX_WAIT_TIMEOUT:
+        raise ValueError("timeout_seconds must be from 0 to 45")
+    return below, timeout
 
 
 class MidiOut:
@@ -263,108 +461,436 @@ def device_name():
 
 
 class Player:
+    """One worker plays either a whole score or a continuous stream.
+
+    play, enqueue, and wait arm the worker and return. The tool result is
+    written when the work finishes, so the MCP read loop stays free.
+    """
+
     def __init__(self, write_result):
         self._write_result = write_result
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
         self._midi_lock = threading.Lock()
         self._midi = MidiOut()
-        self._stop = threading.Event()
-        self._thread = None
-        self._generation = 0
-        self._pending = None  # (request_id, generation)
+        self._mode = "idle"
+        self._closed = False
+        self._arming = False
+        self._sending = False
+        self._stop_flag = False
+        self._stream_id = 0
+        self._prepare = False
+        self._origin = None
+        self._plan = StreamPlan()
+        self._oneshot_request = None
+        self._oneshot_events = []
+        self._oneshot_duration = 0.0
+        self._oneshot_count = 0
+        self._enqueue_after = None
+        self._wait = None
+        self._error = None
+        self._worker = threading.Thread(target=self._worker, name="piano-play", daemon=True)
+        self._worker.start()
 
     def play(self, events, duration, note_count, request_id):
-        with self._lock:
-            old_stop = self._stop
-            old_thread = self._thread
-            old_pending = self._pending
-            self._pending = None
-            old_stop.set()
-        if old_thread is not None and old_thread.is_alive():
-            old_thread.join(timeout=2)
-        if old_pending is not None:
+        old_request = None
+        with self._cond:
+            if self._mode == "oneshot" and self._oneshot_request is not None:
+                old_request = self._oneshot_request
+            self._oneshot_request = request_id
+            self._oneshot_events = list(events)
+            self._oneshot_duration = duration
+            self._oneshot_count = note_count
+            self._mode = "oneshot"
+            self._stop_flag = False
+            self._stream_id += 1
+            self._plan = StreamPlan()
+            self._origin = None
+            self._error = None
+            self._arming = True
+            self._cond.notify_all()
+        kept = self._release_arming("oneshot", request_id)
+        if old_request is not None:
             self._write_result(
-                old_pending[0],
+                old_request,
                 tool_text("Stopped because a new score replaced it."),
             )
-        with self._lock:
-            self._generation += 1
-            generation = self._generation
-            self._stop = threading.Event()
-            stop = self._stop
-            self._pending = (request_id, generation)
-            self._thread = threading.Thread(
-                target=self._run,
-                args=(events, duration, note_count, generation, stop),
-                name="piano-play",
-                daemon=True,
+        if not kept:
+            self._abandon_oneshot(request_id, note_count, duration)
+
+    def enqueue(self, arguments, request_id):
+        try:
+            place_phrase(0.0, arguments, 0.0)
+        except ValueError as exc:
+            self._write_result(request_id, tool_text(str(exc), is_error=True))
+            return
+        superseded = None
+        info = None
+        token = None
+        with self._cond:
+            if self._mode == "oneshot":
+                if self._enqueue_after is not None:
+                    superseded = self._enqueue_after[0]
+                self._enqueue_after = (request_id, arguments)
+            else:
+                info, token = self._apply_enqueue_locked(arguments)
+        if superseded is not None:
+            self._write_result(superseded, tool_text("Replaced by a new enqueue."))
+        if info is None:
+            return
+        self._finish_enqueue(request_id, info, token)
+
+    def begin_wait(self, arguments, request_id):
+        try:
+            below, timeout = wait_arguments(arguments)
+        except ValueError as exc:
+            self._write_result(request_id, tool_text(str(exc), is_error=True))
+            return
+        with self._cond:
+            old = self._wait
+            old_text = self._status_text_locked() if old is not None else None
+            error = self._error
+            now = self._now_locked()
+            done_now = (
+                error is not None
+                or self._mode != "stream"
+                or self._buffered_locked(now) <= below
+                or timeout == 0
             )
-            self._thread.start()
+            if done_now:
+                self._wait = None
+                if error is not None:
+                    self._error = None
+                    text = error
+                    is_error = True
+                else:
+                    text = self._status_text_locked()
+                    is_error = False
+            else:
+                self._wait = (request_id, below, time.perf_counter() + timeout)
+                text = None
+                is_error = False
+            self._cond.notify_all()
+        if old is not None:
+            self._write_result(old[0], tool_text(old_text))
+        if text is not None:
+            self._write_result(request_id, tool_text(text, is_error=is_error))
 
     def stop(self):
-        with self._lock:
-            playing = self._thread is not None and self._thread.is_alive()
-            self._stop.set()
-        if not playing:
+        with self._cond:
+            busy = self._mode != "idle" or self._oneshot_request is not None
+            self._mode = "idle"
+            self._stop_flag = True
+            self._stream_id += 1
+            self._plan = StreamPlan()
+            self._origin = None
+            self._arming = False
+            dropped = self._enqueue_after
+            self._enqueue_after = None
+            waiting = self._wait
+            self._wait = None
+            self._cond.notify_all()
+        self._wait_until_quiet_send()
+        self._silence()
+        if dropped is not None:
+            self._write_result(dropped[0], tool_text("Stopped before the phrase was queued."))
+        if waiting is not None:
+            self._write_result(waiting[0], tool_text(format_wait(0.0, 0.0, False)))
+        if not busy:
             return "Nothing is playing."
         return "Stopping."
 
     def cancel(self, request_id):
-        with self._lock:
-            if self._pending is not None and self._pending[0] == request_id:
-                self._pending = None
-                self._stop.set()
+        with self._cond:
+            if self._oneshot_request == request_id:
+                self._oneshot_request = None
+                self._stop_flag = True
+                if self._mode == "oneshot":
+                    self._mode = "idle"
+                self._cond.notify_all()
+                return
+            if self._enqueue_after is not None and self._enqueue_after[0] == request_id:
+                self._enqueue_after = None
+                return
+            if self._wait is not None and self._wait[0] == request_id:
+                self._wait = None
 
-    def wait(self):
-        thread = self._thread
-        if thread is not None:
-            thread.join()
+    def wait_until_quiet(self):
+        """Block until the current score or stream has finished, including grace."""
+        while True:
+            with self._cond:
+                if self._closed:
+                    return
+                now = self._now_locked()
+                active = (
+                    self._mode != "idle"
+                    or self._arming
+                    or self._oneshot_request is not None
+                    or self._enqueue_after is not None
+                )
+                in_grace = (
+                    self._plan.has_session
+                    and now < self._plan.queued_until + GRACE_SECONDS
+                )
+                if not active and not in_grace:
+                    return
+            time.sleep(0.05)
 
     def close(self):
-        self.stop()
-        self.wait()
+        with self._cond:
+            self._closed = True
+            self._mode = "idle"
+            self._stop_flag = True
+            self._arming = False
+            self._stream_id += 1
+            self._cond.notify_all()
+        self._worker.join(timeout=3)
+        self._silence()
         with self._midi_lock:
             self._midi.close()
 
-    def _run(self, events, duration, note_count, generation, stop):
-        outcome = "finished"
-        detail = ""
+    def _apply_enqueue_locked(self, arguments):
+        now = self._now_locked() if self._plan.has_session else 0.0
+        new_plan, info = plan_enqueue(self._plan, arguments, now)
+        if info["new_clock"]:
+            self._stream_id += 1
+            self._origin = time.perf_counter()
+            self._prepare = True
+            self._arming = True
+        self._plan = new_plan
+        self._mode = "stream"
+        self._stop_flag = False
+        self._cond.notify_all()
+        return info, self._stream_id
+
+    def _finish_enqueue(self, request_id, info, token):
+        if info["new_clock"]:
+            kept = self._release_arming("stream", token)
+        else:
+            with self._cond:
+                kept = self._mode == "stream" and self._stream_id == token
+        if not kept:
+            self._write_result(request_id, tool_text("Stopped before the phrase was queued."))
+            return
+        prefix = ""
+        error = self._take_error()
+        if error:
+            prefix = "Previous playback failed. "
+        self._write_result(request_id, tool_text(prefix + format_enqueue(info)))
+
+    def _release_arming(self, mode, token):
+        self._wait_until_quiet_send()
+        self._silence()
+        with self._cond:
+            if mode == "stream":
+                kept = self._mode == "stream" and self._stream_id == token
+            else:
+                kept = self._mode == "oneshot" and self._oneshot_request == token
+            if kept:
+                self._arming = False
+            self._cond.notify_all()
+            return kept
+
+    def _abandon_oneshot(self, request_id, note_count, duration):
+        with self._cond:
+            if self._oneshot_request != request_id:
+                return
+            if self._mode == "oneshot" or self._arming:
+                return
+            self._oneshot_request = None
+        text = (
+            f"Stopped. The score had {note_count} notes and was "
+            f"{duration:.2f} seconds."
+        )
+        self._write_result(request_id, tool_text(text))
+
+    def _wait_until_quiet_send(self):
+        with self._cond:
+            while self._sending and not self._closed:
+                self._cond.wait(timeout=0.5)
+
+    def _silence(self):
+        with self._midi_lock:
+            if self._midi._open:
+                try:
+                    self._midi.silence()
+                except OSError:
+                    pass
+
+    def _take_error(self):
+        with self._cond:
+            error = self._error
+            self._error = None
+            return error
+
+    def _now_locked(self):
+        if self._origin is None:
+            return 0.0
+        return time.perf_counter() - self._origin
+
+    def _buffered_locked(self, now):
+        if not self._plan.has_session:
+            return 0.0
+        return max(0.0, self._plan.queued_until - now)
+
+    def _playing_locked(self, now):
+        if self._mode != "stream":
+            return False
+        if self._buffered_locked(now) > 0:
+            return True
+        return any(event[0] > now for event in self._plan.events)
+
+    def _status_text_locked(self):
+        now = self._now_locked()
+        beat = beat_at(self._plan.phrases, now) if self._plan.has_session else 0.0
+        return format_wait(self._buffered_locked(now), beat, self._playing_locked(now))
+
+    def _take_finished_wait_locked(self):
+        if self._wait is None:
+            return None
+        request_id, below, deadline = self._wait
+        now = self._now_locked()
+        error = self._error
+        timed_out = time.perf_counter() >= deadline
+        idle = self._mode != "stream"
+        low = self._buffered_locked(now) <= below
+        if error is None and not idle and not low and not timed_out:
+            return None
+        self._wait = None
+        if error is not None:
+            self._error = None
+            return request_id, error, True
+        return request_id, self._status_text_locked(), False
+
+    def _stranded_oneshot_locked(self):
+        if self._arming or self._mode == "oneshot" or self._oneshot_request is None:
+            return None
+        request_id = self._oneshot_request
+        count = self._oneshot_count
+        duration = self._oneshot_duration
+        self._oneshot_request = None
+        text = (
+            f"Stopped. The score had {count} notes and was "
+            f"{duration:.2f} seconds."
+        )
+        return request_id, text
+
+    def _worker(self):
+        while True:
+            with self._cond:
+                if self._closed:
+                    return
+                finished = self._take_finished_wait_locked()
+                stranded = self._stranded_oneshot_locked()
+                if self._arming:
+                    job = None
+                    self._cond.wait(timeout=0.05)
+                elif self._mode == "oneshot" and self._oneshot_request is not None:
+                    job = (
+                        "oneshot",
+                        self._oneshot_request,
+                        list(self._oneshot_events),
+                        self._oneshot_duration,
+                        self._oneshot_count,
+                    )
+                elif self._mode == "stream":
+                    job = ("stream", self._stream_id)
+                else:
+                    job = None
+                    self._cond.wait(timeout=0.05)
+            if finished is not None:
+                request_id, text, is_error = finished
+                self._write_result(request_id, tool_text(text, is_error=is_error))
+            if stranded is not None:
+                request_id, text = stranded
+                self._write_result(request_id, tool_text(text))
+            if job is None:
+                continue
+            if job[0] == "oneshot":
+                self._run_oneshot(*job[1:])
+            else:
+                self._run_stream(job[1])
+
+    def _send(self, status, data1, data2, owns):
+        with self._cond:
+            if not owns():
+                return False
+            self._sending = True
         try:
             with self._midi_lock:
-                self._midi.open_mapper()
+                self._midi.short(status, data1, data2)
+        finally:
+            with self._cond:
+                self._sending = False
+                self._cond.notify_all()
+        return True
+
+    def _open_piano(self, prepare):
+        with self._midi_lock:
+            self._midi.open_mapper()
+            if prepare:
                 self._midi.prepare_piano()
+
+    def _run_oneshot(self, request_id, events, duration, note_count):
+        outcome = "finished"
+        detail = ""
+
+        def owns():
+            return (
+                self._mode == "oneshot"
+                and self._oneshot_request == request_id
+                and not self._stop_flag
+            )
+
+        try:
+            self._open_piano(True)
             started = time.perf_counter()
             for when, kind, note, velocity in events:
-                while not stop.is_set():
+                while True:
+                    with self._cond:
+                        if not owns():
+                            outcome = "stopped" if self._stop_flag or self._mode != "oneshot" else "replaced"
+                            break
                     remaining = when - (time.perf_counter() - started)
                     if remaining <= 0:
                         break
-                    if stop.wait(min(remaining, 0.05)):
-                        break
-                if stop.is_set():
-                    outcome = "stopped"
+                    with self._cond:
+                        self._cond.wait(timeout=min(remaining, 0.05))
+                if outcome != "finished":
                     break
-                with self._midi_lock:
-                    status = 0x90 if kind == 1 else 0x80
-                    self._midi.short(status, note, velocity)
+                status = 0x90 if kind == 1 else 0x80
+                if not self._send(status, note, velocity, owns):
+                    with self._cond:
+                        outcome = "stopped" if self._stop_flag or self._mode != "oneshot" else "replaced"
+                    break
         except Exception as exc:
             outcome = "error"
             detail = str(exc)
-        if outcome != "finished":
-            try:
-                with self._midi_lock:
-                    self._midi.silence()
-            except Exception:
-                pass
-        self._finish(generation, outcome, detail, note_count, duration)
+        if outcome in ("stopped", "error"):
+            self._silence()
+        self._finish_oneshot(request_id, outcome, detail, note_count, duration)
 
-    def _finish(self, generation, outcome, detail, note_count, duration):
-        with self._lock:
-            pending = self._pending
-            if pending is None or pending[1] != generation:
+    def _finish_oneshot(self, request_id, outcome, detail, note_count, duration):
+        info = None
+        token = None
+        enqueue_id = None
+        enqueue_error = None
+        with self._cond:
+            if self._oneshot_request != request_id:
                 return
-            self._pending = None
-            request_id = pending[0]
+            self._oneshot_request = None
+            if self._mode == "oneshot":
+                self._mode = "idle"
+            if outcome == "finished" and self._enqueue_after is not None and not self._stop_flag:
+                enqueue_id, arguments = self._enqueue_after
+                self._enqueue_after = None
+                try:
+                    info, token = self._apply_enqueue_locked(arguments)
+                except ValueError as exc:
+                    enqueue_error = str(exc)
+            elif self._enqueue_after is not None:
+                enqueue_id, _arguments = self._enqueue_after
+                self._enqueue_after = None
+                enqueue_error = "Stopped before the phrase was queued."
         if outcome == "finished":
             try:
                 where = device_name()
@@ -378,11 +904,104 @@ class Player:
                 f"{duration:.2f} seconds."
             )
             self._write_result(request_id, tool_text(text))
-        else:
+        elif outcome == "error":
             self._write_result(
                 request_id,
                 tool_text(detail or "Playback failed.", is_error=True),
             )
+        if enqueue_error is not None and enqueue_id is not None:
+            self._write_result(
+                enqueue_id,
+                tool_text(enqueue_error, is_error=outcome == "error"),
+            )
+        elif info is not None and enqueue_id is not None:
+            self._finish_enqueue(enqueue_id, info, token)
+
+    def _fail_stream(self, stream_id, exc):
+        with self._cond:
+            if self._stream_id != stream_id:
+                return
+            self._mode = "idle"
+            self._plan = StreamPlan()
+            self._origin = None
+            self._error = str(exc) or "Playback failed."
+            self._cond.notify_all()
+        self._silence()
+
+    def _run_stream(self, stream_id):
+        with self._cond:
+            if self._mode != "stream" or self._stream_id != stream_id:
+                return
+            prepare = self._prepare
+            self._prepare = False
+
+        def owns():
+            return (
+                self._mode == "stream"
+                and self._stream_id == stream_id
+                and not self._stop_flag
+            )
+
+        try:
+            self._open_piano(prepare)
+        except Exception as exc:
+            self._fail_stream(stream_id, exc)
+            return
+
+        while True:
+            with self._cond:
+                if not owns():
+                    # Idle means stop. A new play or stream silences itself.
+                    silence = self._mode == "idle"
+                    finished = self._take_finished_wait_locked()
+                    due = None
+                    leave = True
+                else:
+                    silence = False
+                    now = self._now_locked()
+                    due = [event for event in self._plan.events if event[0] <= now]
+                    self._plan.events = [
+                        event for event in self._plan.events if event[0] > now
+                    ]
+                    finished = self._take_finished_wait_locked()
+                    if due:
+                        leave = False
+                    else:
+                        past_grace = (
+                            now >= self._plan.queued_until + GRACE_SECONDS
+                            and not self._plan.events
+                        )
+                        if past_grace:
+                            self._mode = "idle"
+                            leave = True
+                        else:
+                            delay = 0.05
+                            if self._plan.events:
+                                delay = min(0.05, max(0.0, self._plan.events[0][0] - now))
+                            self._cond.wait(timeout=delay)
+                            leave = False
+            if finished is not None:
+                request_id, text, is_error = finished
+                self._write_result(request_id, tool_text(text, is_error=is_error))
+            if leave:
+                if silence:
+                    self._silence()
+                return
+            if not due:
+                continue
+            for _when, kind, note, velocity in due:
+                status = 0x90 if kind == 1 else 0x80
+                try:
+                    sent = self._send(status, note, velocity, owns)
+                except Exception as exc:
+                    self._fail_stream(stream_id, exc)
+                    return
+                if not sent:
+                    with self._cond:
+                        silence = self._mode == "idle"
+                    if silence:
+                        self._silence()
+                    return
 
 
 def tool_text(text, is_error=False):
@@ -428,11 +1047,64 @@ PLAY_SCHEMA = {
     "required": ["notes"],
 }
 
+ENQUEUE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "tempo": PLAY_SCHEMA["properties"]["tempo"],
+        "notes": PLAY_SCHEMA["properties"]["notes"],
+        "beats": {
+            "type": "number",
+            "description": (
+                "Phrase length in quarter notes. The next phrase starts here. "
+                "Defaults to the latest note end. Notes may ring past it."
+            ),
+        },
+    },
+    "required": ["notes"],
+}
+
+WAIT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "buffered_below": {
+            "type": "number",
+            "description": "Return when this many seconds of music remain. Default 12.",
+        },
+        "timeout_seconds": {
+            "type": "number",
+            "description": "Return anyway after this many seconds. Default 20. Maximum 45.",
+        },
+    },
+}
+
+ENQUEUE_DESCRIPTION = (
+    "Add the next phrase to a piano stream and return immediately. "
+    "beat 0 is the join onto the end of the queued music, not the start of the song. "
+    "Keep about 20 to 40 seconds queued. Each phrase is at most 2 minutes and 2000 notes. "
+    "The session itself has no duration limit. A phrase may use its own tempo. "
+    "Optional beats sets the phrase length in quarter notes so a note can ring into "
+    "the next phrase. enqueue during play waits until that score finishes, then starts "
+    "the stream. The result reports seconds still buffered and the join beat."
+)
+
+WAIT_DESCRIPTION = (
+    "Wait until the stream has buffered_below seconds of music left (default 12), "
+    "then return how much is buffered and the current beat. Use the remaining buffer "
+    "to write the next phrase and call enqueue before it runs out. timeout_seconds "
+    "(default 20, max 45) returns earlier. wait while nothing is streaming returns "
+    "immediately. This does not stop the music."
+)
+
 TOOLS = [
     {"name": "play", "description": PLAY_DESCRIPTION, "inputSchema": PLAY_SCHEMA},
+    {"name": "enqueue", "description": ENQUEUE_DESCRIPTION, "inputSchema": ENQUEUE_SCHEMA},
+    {"name": "wait", "description": WAIT_DESCRIPTION, "inputSchema": WAIT_SCHEMA},
     {
         "name": "stop",
-        "description": "Silence the piano immediately. A play that is still waiting returns as stopped.",
+        "description": (
+            "Silence the piano immediately. Ends a play or a stream. "
+            "A play that is still waiting returns as stopped."
+        ),
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -482,11 +1154,14 @@ class Server:
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": "piano", "version": "1.0.0"},
                         "instructions": (
-                            "Compose for one piano. Call play with tempo and notes. "
+                            "Compose for one piano. For a finished piece, call play with the "
+                            "whole score. It returns when the sound finishes. To keep a song "
+                            "going, call enqueue with the next phrase (beat 0 is the join) "
+                            "and wait until about 12 seconds are left, then enqueue again. "
+                            "Do not mix play and enqueue in one performance. Stop ends either mode. "
                             "pitch examples: C4 is middle C, F#5, Bb3. "
-                            "beat is the start in quarter notes and length is the "
-                            "duration in quarter notes. Chords share a beat. "
-                            "The call returns after the sound finishes. Call stop to cut it off."
+                            "beat is the start in quarter notes and length is the duration "
+                            "in quarter notes. Chords share a beat."
                         ),
                     },
                 )
@@ -518,6 +1193,12 @@ class Server:
         arguments = params.get("arguments") or {}
         if name == "stop":
             self._write_result(request_id, tool_text(self._player.stop()))
+            return
+        if name == "enqueue":
+            self._player.enqueue(arguments, request_id)
+            return
+        if name == "wait":
+            self._player.begin_wait(arguments, request_id)
             return
         if name != "play":
             self._write_result(
@@ -578,9 +1259,75 @@ def play_score_file(path):
     play_score(arguments)
 
 
+STREAM_DEMO = [
+    {
+        "tempo": 100,
+        "beats": 2,
+        "notes": [
+            {"pitch": "C4", "beat": 0, "length": 2.5, "velocity": 90},
+            {"pitch": "E4", "beat": 0, "length": 2.5, "velocity": 80},
+            {"pitch": "G4", "beat": 0, "length": 2.5, "velocity": 80},
+        ],
+    },
+    {
+        "tempo": 100,
+        "notes": [
+            {"pitch": "C5", "beat": 0, "length": 0.5, "velocity": 100},
+            {"pitch": "G4", "beat": 0.5, "length": 0.5},
+            {"pitch": "E4", "beat": 1, "length": 0.5},
+            {"pitch": "C4", "beat": 1.5, "length": 1},
+        ],
+    },
+]
+
+
+def play_stream(phrases):
+    """Enqueue every phrase now, then wait until the stream and its grace end."""
+    pending = {"count": len(phrases)}
+    done = threading.Event()
+    failed = {"error": False}
+
+    def capture(request_id, payload):
+        text = payload["content"][0]["text"]
+        print(text)
+        if payload.get("isError"):
+            failed["error"] = True
+        pending["count"] -= 1
+        if pending["count"] <= 0:
+            done.set()
+
+    player = Player(capture)
+    for index, phrase in enumerate(phrases, start=1):
+        player.enqueue(phrase, index)
+    if not done.wait(timeout=10):
+        print("Timed out waiting for enqueue.", file=sys.stderr)
+        player.close()
+        sys.exit(1)
+    player.wait_until_quiet()
+    player.close()
+    if failed["error"]:
+        sys.exit(1)
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--demo":
         play_score(DEMO_SCORE)
+        return
+    if len(sys.argv) == 2 and sys.argv[1] == "--demo-stream":
+        play_stream(STREAM_DEMO)
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "--bottles":
+        if len(sys.argv) != 3:
+            print("Usage: python server.py --bottles N", file=sys.stderr)
+            sys.exit(2)
+        import bottles
+
+        try:
+            count = bottles.parse_count(sys.argv[2])
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            sys.exit(2)
+        bottles.play(count)
         return
     if len(sys.argv) == 2 and sys.argv[1].lower().endswith(".json"):
         try:
@@ -590,7 +1337,10 @@ def main():
             sys.exit(1)
         return
     if len(sys.argv) > 1:
-        print("Usage: python server.py [score.json | --demo]", file=sys.stderr)
+        print(
+            "Usage: python server.py [score.json | --demo | --demo-stream | --bottles N]",
+            file=sys.stderr,
+        )
         sys.exit(2)
     Server().serve()
 
